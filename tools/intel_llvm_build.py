@@ -14,7 +14,8 @@ Where ROCm's HIP is installed (free software), it builds the HIP target (AMD GPU
 libraries built by the same compiler (DEVICE_LIBS_TAG, below).  --contrib builds the same
 clone with the CUDA target too (NVIDIA GPUs; it needs NVIDIA's CUDA toolkit, which is not free software: the contrib
 build mode), into .tools/intel-llvm-contrib/ (build/, install/).  --windows cross-builds the SYCL runtime for Windows
-from the same clone, with the --contrib toolchain's tools, into .tools/intel-llvm-win/ (a Windows engine's headers,
+from the same clone, with the --contrib toolchain's tools when that toolchain is built and the free toolchain's
+otherwise (a SYCL-only runtime then: no CUDA adapter), into .tools/intel-llvm-win/ (a Windows engine's headers,
 import libraries and DLLs).  A finished install/ carries XESTRATA.json (the tag,
 its commit, the date, the GPUs' matrix engines as tools/xmx_probe.cpp saw them).  Run again, it uses a finished install
 of the same tag as it is, asks before building another tag over an older one, and continues an interrupted build where
@@ -594,22 +595,31 @@ set(CMAKE_TRY_COMPILE_CONFIGURATION Release)
 
 
 def build_windows(tag: str, xwin: Path, keep_build: bool, jobs: int | None) -> None:
+    # the host tools: the contrib toolchain's when it is built (the runtime then carries the CUDA adapter),
+    # otherwise the free toolchain's, which gives a SYCL-only runtime -- an Intel-only engine needs no CUDA
+    # toolkit and no second, contrib toolchain build just for its Windows runtime
     host = ROOT / ".tools" / "intel-llvm-contrib" / "install"
     rec = json.loads((host / "XESTRATA.json").read_text()) if (host / "XESTRATA.json").exists() else {}
-    if rec.get("tag") != tag or "cuda" not in rec.get("backends", []):
-        fail(f"--windows runs the tools of the contrib toolchain of {tag} on this machine, which is not built",
-             f"build it first: tools/intel_llvm_build.py --contrib --tag {tag}")
+    sycl_only = rec.get("tag") != tag or "cuda" not in rec.get("backends", [])
+    if sycl_only:
+        host = ROOT / ".tools" / "intel-llvm" / "install"
+        rec = json.loads((host / "XESTRATA.json").read_text()) if (host / "XESTRATA.json").exists() else {}
+        if rec.get("tag") != tag:
+            fail(f"--windows runs the tools of a toolchain of {tag} on this machine, which is not built",
+                 f"build one first: tools/intel_llvm_build.py --contrib --tag {tag} (with the CUDA adapter), or "
+                 f"tools/intel_llvm_build.py --tag {tag} (SYCL only)")
+    kind = "free" if sycl_only else "contrib"
+    again = f"tools/intel_llvm_build.py {'--contrib ' if not sycl_only else ''}--rebuild"
     if rec.get("patches") != patch_fingerprints():
-        fail("the contrib toolchain was built with different patches",
-             "build it again: tools/intel_llvm_build.py --contrib --rebuild")
+        fail(f"the {kind} toolchain was built with different patches", f"build it again: {again}")
     lacking = [t for t in (*HOST_TOOLS, *HOST_TOOLS_EXTRA) if not (host / "bin" / t).exists()]
     if lacking:
-        fail(f"the contrib toolchain lacks {', '.join(lacking)} (built before --windows needed them)",
-             f"build it again: tools/intel_llvm_build.py --contrib --rebuild --tag {tag}")
+        fail(f"the {kind} toolchain lacks {', '.join(lacking)} (built before --windows needed them)",
+             f"build it again: {again} --tag {tag}")
     if not (xwin / "crt" / "include").is_dir():
         fail(f"no MSVC CRT and Windows SDK in {xwin}", "xwin's splat: docs/DEVTOOLS.md#windows-cross-build, or --xwin")
     prepare_source(tag)
-    cuda = fetch_win_cuda(OUT / "cuda")
+    cuda = None if sycl_only else fetch_win_cuda(OUT / "cuda")
     hip = win_hip(OUT / "hip") if "hip" in rec.get("backends", []) else None
     if hip is None:
         say(f"note: no ROCm HIP for {WIN_HIP_DLL} here, or a contrib toolchain without the HIP target: the Windows "
@@ -625,7 +635,7 @@ def build_windows(tag: str, xwin: Path, keep_build: bool, jobs: int | None) -> N
     options = [
         f"-DCMAKE_TOOLCHAIN_FILE={toolchain}", "-DCMAKE_BUILD_TYPE=Release",
         f"-DCMAKE_INSTALL_PREFIX={INSTALL}", "-DLLVM_ENABLE_ASSERTIONS=OFF",
-        f"-DLLVM_TARGETS_TO_BUILD=X86;SPIRV;NVPTX{';AMDGPU' if hip else ''}",
+        f"-DLLVM_TARGETS_TO_BUILD=X86;SPIRV{'' if sycl_only else ';NVPTX'}{';AMDGPU' if hip else ''}",
         "-DLLVM_HOST_TRIPLE=x86_64-pc-windows-msvc",
         # BLAKE3's MASM files: LLVM's ml (llvm-ml) does not assemble them; the C versions are taken
         "-DLLVM_DISABLE_ASSEMBLY_FILES=ON",
@@ -639,12 +649,12 @@ def build_windows(tag: str, xwin: Path, keep_build: bool, jobs: int | None) -> N
         "-DLLVM_BUILD_TOOLS=ON", "-DSYCL_ENABLE_WERROR=OFF", "-DSYCL_INCLUDE_TESTS=OFF", "-DLLVM_ENABLE_DOXYGEN=OFF",
         "-DLLVM_ENABLE_SPHINX=OFF", "-DBUILD_SHARED_LIBS=OFF", "-DSYCL_ENABLE_XPTI_TRACING=ON",
         "-DLLVM_ENABLE_LLD=OFF", "-DLLVM_SPIRV_ENABLE_LIBSPIRV_DIS=OFF", "-DXPTI_ENABLE_WERROR=OFF",
-        f"-DSYCL_ENABLE_BACKENDS=level_zero;level_zero_v2;cuda;opencl{';hip' if hip else ''}",
+        f"-DSYCL_ENABLE_BACKENDS=level_zero;level_zero_v2;{'opencl' if sycl_only else 'cuda;opencl'}{';hip' if hip else ''}",
         # no sycl-jit (the runtime compiler, kernel_compiler's), which the engine does not use: it would build most of
         # LLVM's code generation and clang for Windows
         "-DSYCL_ENABLE_EXTENSION_JIT=OFF",
         "-DSYCL_ENABLE_MAJOR_RELEASE_PREVIEW_LIB=OFF",
-        "-DSYCL_UR_FORCE_FETCH_LEVEL_ZERO=ON", f"-DCUDAToolkit_ROOT={cuda}", "-DLLVM_ENABLE_DIA_SDK=OFF",
+        "-DSYCL_UR_FORCE_FETCH_LEVEL_ZERO=ON", "-DLLVM_ENABLE_DIA_SDK=OFF",
         "-DLLVM_ENABLE_ZSTD=FORCE_ON", "-DLLVM_USE_STATIC_ZSTD=ON", f"-Dzstd_INCLUDE_DIR={zstd / 'include'}",
         f"-Dzstd_LIBRARY={zstd / 'lib' / 'zstd_static.lib'}",
         f"-Dzstd_STATIC_LIBRARY={zstd / 'lib' / 'zstd_static.lib'}",
@@ -659,17 +669,22 @@ def build_windows(tag: str, xwin: Path, keep_build: bool, jobs: int | None) -> N
     if hip:
         options += ["-DUR_HIP_PLATFORM=AMD", f"-DUR_HIP_ROCM_DIR={hip}", f"-DUR_HIP_INCLUDE_DIR={hip / 'include'}",
                     f"-DUR_HIP_HSA_INCLUDE_DIRS={hip / 'include'}", f"-DUR_HIP_LIB_DIR={hip / 'lib'}"]
+    if not sycl_only:
+        options += [f"-DCUDAToolkit_ROOT={cuda}"]
     # llvm-rc preprocesses the resource scripts with the clang it finds on PATH: the host toolchain's
     env = dict(os.environ, PATH=f"{hb}{os.pathsep}{os.environ.get('PATH', '')}")
     started = time.time()
     # configured every time, so a kept build tree takes the options a change of this script gives (zstd)
     run(["cmake", "-G", "Ninja", "-S", s / "llvm", "-B", BUILD, *options], env=env)
     targets = [*WIN_TARGETS, *(["ur_adapter_hip"] if hip else [])]
+    if sycl_only:
+        targets.remove("ur_adapter_cuda")
     run(["cmake", "--build", BUILD, "--target", *targets, "--", "-j", str(jobs or os.cpu_count() or 4)], env=env)
     shutil.rmtree(INSTALL, ignore_errors=True)
     for component in WIN_COMPONENTS:
         run(["cmake", "--install", BUILD, "--component", component])
-    for rel in (*WIN_FILES, *(["bin/ur_adapter_hip.dll"] if hip else [])):
+    win_files = [f for f in WIN_FILES if not (sycl_only and f == "bin/ur_adapter_cuda.dll")]
+    for rel in (*win_files, *(["bin/ur_adapter_hip.dll"] if hip else [])):
         (INSTALL / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(BUILD / rel, INSTALL / rel)
     shutil.copytree(s / "xpti" / "include" / "xpti", INSTALL / "include" / "xpti", dirs_exist_ok=True)
@@ -693,7 +708,7 @@ def build_windows(tag: str, xwin: Path, keep_build: bool, jobs: int | None) -> N
     commit = subprocess.run(["git", "-C", str(SRC), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     RECORD.write_text(json.dumps({"tag": tag, "commit": commit, "fixes": [patch_id(p) for p in PATCHES],
                                   "patches": patch_fingerprints(), "target": "x86_64-pc-windows-msvc",
-                                  "cuda": WIN_CUDA, "zstd": WIN_ZSTD,
+                                  "cuda": None if sycl_only else WIN_CUDA, "zstd": WIN_ZSTD,
                                   "hip": WIN_HIP_DLL if hip else None,
                                   "built": time.strftime("%Y-%m-%d %H:%M"),
                                   "minutes": round((time.time() - started) / 60)}, indent=1))
