@@ -4475,7 +4475,8 @@ struct HcWriteEsimd {
                             sv = hc_load_f32<COLS>(shf + (size_t) tok * Nt + d0);
                         }
                         if (a.sg_ptr != nullptr) {
-                            const float sg_s = 1.0f / (1.0f + exp(-a.sg_ptr[tok]));
+                            // qualified: an unqualified exp on a scalar float binds <cmath>'s ::exp (expf), which ESIMD cannot link (#110)
+                            const float sg_s = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-a.sg_ptr[tok]));
                             sv *= sg_s;
                         }
                         bo[m] += sv;
