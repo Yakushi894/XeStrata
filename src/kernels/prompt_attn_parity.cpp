@@ -265,7 +265,11 @@ int check(const char* name, int64_t nh, int64_t nkv, int64_t hd, int64_t pos0, i
     par::copy_out(attn.data(), d_attn, attn.size());
 
     double err = 0.0;
-    for (size_t i = 0; i < attn.size(); ++i) err = std::max(err, std::fabs((double) attn[i] - ref[i]));
+    for (size_t i = 0; i < attn.size(); ++i) {
+        const double d = std::fabs((double) attn[i] - ref[i]);
+        err = std::isfinite(d) ? std::max(err, d) : HUGE_VAL;   // std::max(err, NaN) is err: a NaN passed
+        if (err == HUGE_VAL) break;
+    }
     // the device may take the WMMA kernel, the pools overload the matrix engines'
     const double rel = err / scale_out, tol = fma && fmt <= kF16 ? 1e-4 : 5e-3;
     std::printf("  %-34s %lld queries after %lld cells, vs FP64 %.3e of the scale (%s, at most %.0e) %s\n", name,
@@ -294,6 +298,14 @@ int main() {
     bad += check("PLaMo 8B window (32/4 x 128)", 32, 4, 128, 300, 70, kPlain, 96);
     bad += check("PLaMo 2B pools window (24/4 x 128)", 24, 4, 128, 300, 70, kF16, 96);
     bad += check("PLaMo 2B window, ring (24/4 x 128)", 24, 4, 128, 300, 70, kF16, 96, 3);
+    // Muse-Glimmer 30B: 16 query heads on each K/V head, full layers and the sliding-window ones' ring
+    bad += check("Muse-Glimmer 30B (32/2 x 128)", 32, 2, 128, 37, 45);
+    bad += check("Muse-Glimmer 30B pools (32/2 x 128)", 32, 2, 128, 37, 45, kF16);
+    bad += check("Muse-Glimmer 30B pools INT8 (32/2 x 128)", 32, 2, 128, 37, 45, kI8);
+    bad += check("Muse-Glimmer 30B window, ring (32/2 x 128)", 32, 2, 128, 300, 70, kF16, 96, 3);
+    // past 256 rows, where oneDNN's SDPA is in the choice, with whole blocks of keys outside a query's window
+    bad += check("Muse-Glimmer 30B window, long chunk (32/2 x 128)", 32, 2, 128, 2000, 400, kF16, 2048);
+    bad += check("PLaMo 8B window, long chunk (32/4 x 128)", 32, 4, 128, 2000, 400, kF16, 2048);
     std::printf("prompt_attn: %d failures\n", bad);
     return bad ? 1 : 0;
 }

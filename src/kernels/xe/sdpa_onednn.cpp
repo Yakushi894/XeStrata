@@ -74,7 +74,7 @@ enum : size_t { kQ = 0, kK, kV, kScale, kO, kKeys, kRows, kNegInf, kMask };
 // q [1][heads][rows][hd], k and v [1][heads][keys][hd]; with them oneDNN's 5D GQA, q [1][kv_heads][G][rows][hd], k and
 // v [1][kv_heads][1][keys][hd].  causal: the bottom-right aligned mask oneDNN generates (GenIndex), its lengths host
 // scalars as its pattern has them (its fused kernel reads the offset from the shapes); with a window, an explicit
-// mask instead ([rows][keys] FP16, 0 or -inf, added to the scaled scores: the fused pattern's attention mask), which
+// mask instead ([rows][keys] FP16, 0 or -30000, added to the scaled scores: the fused pattern's attention mask), which
 // GenIndex's pattern has no band for.
 dg::compiled_partition compile(const dnnl::engine& eng, int64_t rows, int64_t keys, int64_t heads, int64_t kv_heads,
                                int64_t hd, bool causal, int64_t B, int64_t window) {
@@ -302,7 +302,8 @@ bool train_call(sycl::queue& q, int64_t rows, int64_t keys, int64_t heads, int64
 namespace {
 
 // The window's mask for `rows` rows over `keys` keys: row r sees the keys c with r + keys - rows - window < c <=
-// r + keys - rows (0), the others -inf; made once a shape on the device, the last 4 kept.  Returns null while
+// r + keys - rows (0), the others -30000: a probability of 0 as with -inf, which gave NaN (an Arc Pro B60, 32/2 heads
+// of 128, 400 rows after 2000 cells, window 2048); made once a shape on the device, the last 4 kept.  Returns null while
 // recording a SYCL graph or on transient OOM (the caller falls back without poisoning the shape).
 sycl::half* band_mask(Sdpa& d, sycl::queue& q, int64_t rows, int64_t keys, int64_t window) {
     const auto key = std::make_tuple(rows, keys, window);
@@ -325,7 +326,7 @@ sycl::half* band_mask(Sdpa& d, sycl::queue& q, int64_t rows, int64_t keys, int64
     q.parallel_for(sycl::range<2>((size_t) rows, (size_t) keys), [=](sycl::id<2> i) {
         const int64_t r = (int64_t) i[0], c = (int64_t) i[1], last = r + off;
         m[r * keys + c] = c <= last && c > last - window ? sycl::half(0.0f)
-                                                          : sycl::half(-std::numeric_limits<float>::infinity());
+                                                          : sycl::half(-30000.0f);
     });
     d.masks.emplace_front(key, m);
     return m;
