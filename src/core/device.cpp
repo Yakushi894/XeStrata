@@ -386,7 +386,9 @@ CompilerWorkaround intel_compiler_workaround() {
     static const CompilerWorkaround done = [] {
         CompilerWorkaround w;
 #if !defined(_WIN32)
-        if (std::getenv("IGC_EnableGEPSimplification") != nullptr || !xe_gpu_from_xe2()) return w;
+        // under WSL 2 the GPU has no xe node to ask (it is Windows' own): as an affected one
+        if (std::getenv("IGC_EnableGEPSimplification") != nullptr ||
+            (!xe_gpu_from_xe2() && !strata::platform::under_wsl())) return w;
         void* lib = dlopen("libigc.so.2", RTLD_LAZY | RTLD_LOCAL);   // the driver loads the same one later
         if (lib == nullptr) return w;                                 // no Intel compiler: nothing to set
         bool affected = true;                                         // (a file name with no version: as affected)
@@ -1934,6 +1936,9 @@ void apply_linkless_gpu_adapter(bool igpu_candidate_active) {
     }
     if ((any && all) || (igpu_candidate_active && any_intel_linkless)) {
         setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "0", 0);
+        // the v1 adapter refuses a device allocation above max_mem_alloc_size (1 GiB on a B60 under WSL 2: a large
+        // output.weight) unless told to pass Level Zero's relaxed limit, which the v2 adapter always does
+        setenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1", 0);
     }
 #else
     (void) igpu_candidate_active;

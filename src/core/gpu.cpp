@@ -50,6 +50,8 @@ struct Graph {
 
 struct VmemSegment {
     sx::physical_mem mem;
+    size_t pooled = 0;   // vmem_new's bytes, counted in g_pooled_on
+    int device = 0;
 };
 
 namespace {
@@ -63,6 +65,7 @@ std::map<const void*, std::pair<size_t, int>> g_live;   // the block's bytes and
 size_t g_live_bytes = 0;
 std::map<int, size_t> g_live_on;                        // per engine device
 std::map<int, size_t> g_live_peak;                      // high-water mark per engine device
+std::map<int, size_t> g_pooled_on;                      // vmem_new's segments per engine device, mapped or not
 
 struct PeerKey {
     int src = -1;
@@ -756,8 +759,12 @@ bool vmem_unmap_returns(void* va, size_t bytes, VmemSegment* seg, bool* returned
 }
 
 VmemSegment* vmem_new(size_t bytes) {
-    try { return new VmemSegment{sx::physical_mem(rt().device(), rt().context(), bytes)}; }
-    catch (const std::exception& e) { fail("vmem_new", e); return nullptr; }
+    try {
+        auto* seg = new VmemSegment{sx::physical_mem(rt().device(), rt().context(), bytes), bytes, rt().ordinal()};
+        std::lock_guard<std::mutex> lock(g_live_mu);
+        g_pooled_on[seg->device] += bytes;
+        return seg;
+    } catch (const std::exception& e) { fail("vmem_new", e); return nullptr; }
 }
 
 bool vmem_attach(VmemSegment* seg, void* va, size_t bytes) {
@@ -774,7 +781,14 @@ bool vmem_detach(void* va, size_t bytes) {
     } catch (const std::exception& e) { return fail("vmem_detach", e); }
 }
 
-void vmem_delete(VmemSegment* seg) { delete seg; }
+void vmem_delete(VmemSegment* seg) {
+    if (seg == nullptr) return;
+    {
+        std::lock_guard<std::mutex> lock(g_live_mu);
+        g_pooled_on[seg->device] -= seg->pooled;
+    }
+    delete seg;
+}
 
 bool is_host_usm(const void* p) {
     if (!p) return false;
@@ -893,11 +907,23 @@ bool mem_info(size_t* free_bytes, size_t* total_bytes, size_t* short_bytes) {
     try {
         const auto& d = rt().device();
         uint64_t free = 0;
-        if (!core::device_free_memory(d, free)) {
-            g_error = "mem_info: the device does not report free memory (set ZES_ENABLE_SYSMAN=1)";
-            return false;
-        }
         uint64_t total = d.get_info<sycl::info::device::global_mem_size>(), margin = 0;
+        if (!core::device_free_memory(d, free)) {
+            // Under WSL 2 the GPU is Windows' own: sysman finds no card and there is no xe driver to ask
+            // (compute-runtime 26.05, an Arc Pro B60).  There: the total less this process's allocations and 1 GiB for
+            // Windows and the runtime; what other programs hold is not seen.
+            if (!platform::under_wsl() || core::integrated_gpu(d)) {
+                g_error = "mem_info: the device does not report free memory (set ZES_ENABLE_SYSMAN=1)";
+                return false;
+            }
+            uint64_t mine = 1ull << 30;
+            {
+                std::lock_guard<std::mutex> lock(g_live_mu);
+                if (auto it = g_live_on.find(rt().ordinal()); it != g_live_on.end()) mine += it->second;
+                if (auto it = g_pooled_on.find(rt().ordinal()); it != g_pooled_on.end()) mine += it->second;
+            }
+            free = total > mine ? total - mine : 0;
+        }
         if (core::integrated_gpu(d)) core::apply_uma_limit(free, total);   // its memory is the system RAM
         else if (d.has(sycl::aspect::ext_intel_pci_address)) {
             std::string pci = d.get_info<sycl::ext::intel::info::device::pci_address>();
