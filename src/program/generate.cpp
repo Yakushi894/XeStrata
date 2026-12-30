@@ -12224,6 +12224,9 @@ int main(int argc, char** argv) {
         // checkpoints it drops right after (they move into the parked image instead of being copied)
         std::function<bool(const ConvCheckpoint&)> park_drops;
         auto park_source = [&](const ParkSource& src, size_t held) -> bool {
+            // The cache holds only what the original norm weights read: it stays as it is while a request runs with
+            // perturbed ones (wss_scale), and what that request leaves behind is not kept.
+            if (wss_mgr.active()) return true;
             // --conversation-cache-min-tokens (upstream 624070c5): a short conversation is not worth one of the slots.
             // Parking is a switch-time decision, so a client's small side requests would otherwise park themselves
             // and, once the cache is full, evict the long conversation they were interleaved with (oldest first) - the
@@ -16546,6 +16549,12 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
+                // The server perturbs the weights by itself for a prompt sent again, then restores them for the next
+                // request.  The live conversation is parked first, and the parked ones stay for the original weights.
+                if (!wss_mgr.active() && !nan_flush && !park_current(0)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
                 bool wss_changed = false;
                 const bool wss_ok = wss_mgr.apply(req_wss_scale, req_wss_seed, g.n_layers, &wss_changed, err);
                 if (wss_changed) {
@@ -16554,7 +16563,10 @@ int main(int argc, char** argv) {
                     live_wss = false;
                     checks.clear();
                     tail_ckpt_len = -1;
-                    conversations.clear();
+                    (void) conversations.take_reuse();   // the K/V kept for the live session's next park
+                    std::fprintf(stderr, "xestrata serve: conversation cache: norm weights %s; the live session starts "
+                                         "over, parked=%zu kept for the original weights\n",
+                                 wss_mgr.active() ? "perturbed" : "restored", conversations.size());
                     for (BSlot& sl : bs) {
                         sl.cached = false;
                         sl.partial = false;
@@ -16707,7 +16719,8 @@ int main(int argc, char** argv) {
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
                 }
             }
-            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_tag);
+            const auto parked = wss_mgr.active() ? strata::core::ConversationCache::Match{}
+                                                 : conversations.best(ids, req_imgs, want_cvec, want_loop_tag);
             std::optional<strata::core::SavedConversation> incoming;
             int64_t in_tokens = 0;
             bool in_live = false;
@@ -17826,7 +17839,7 @@ int main(int argc, char** argv) {
             }
             int64_t head_at = -1;
             const bool want_head = req_head > 0 && req_head < n - 1 && req_ckpt && conversations.enabled() && !multi_gpu &&
-                req_imgs.empty();
+                req_imgs.empty() && !wss_mgr.active();
             if (want_head) {
                 std::vector<int32_t> want_head_ids((size_t) req_head);
                 for (int64_t i = 0; i < req_head; ++i) want_head_ids[(size_t) i] = (int32_t) ids[(size_t) i];
@@ -20614,7 +20627,7 @@ int main(int argc, char** argv) {
         // --conversation-save: the parked conversations, then the live one (the newest file), draining the async writer
         if (disk.enabled()) {
             auto save_exit = [&](strata::core::SavedConversation&& image) {
-                if (!disk.enabled() || nan_flush || wss_mgr.active() || live_wss) return;
+                if (!disk.enabled() || nan_flush) return;   // (a session read with perturbed weights is never parked)
                 const size_t tokens = image.live.ids.size();
                 std::string de;
                 if (!disk.enqueue(std::move(image), "exit", de, /*flush_if_full=*/true))
