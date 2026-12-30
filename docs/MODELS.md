@@ -118,6 +118,7 @@ default.
 | **Ornith-1.5** | 35B (3B active) | 21-80 GB RAM | **`[Vision]`**; suited to smaller-RAM PCs |
 | **llm-jp-4.1** | 32B (3B active) | 30-73 GB RAM | Japanese/English thinking model |
 | **Qwen3.6-35B-A3B** | 35B (3B active) | 31-46 GB RAM | **`[Vision]`**; thinking model for smaller-RAM PCs |
+| **Muse-Glimmer-1.5-30B** | 30B (dense, 52L) | UD-Q4_K_XL to UD-Q5_K_XL on 24 GB VRAM | Your own GGUF (`--gguf`); text only; reasoning efforts low / medium / high / xhigh and tool calls; larger quantizations put blocks on the CPU (`--gpu-layers`); NVFP4 GGUFs are not read |
 | **Qwen3.5-9B** | 9B (dense) | 8 GB RAM + 8-20 GB VRAM | **`[Vision]`**; full weights resident in GPU |
 | **Qwen3.5-2B / 0.8B** | 2B / 0.8B (dense) | 4-8 GB RAM / 2-6 GB VRAM | **`[Vision]`** (text-only on CPU); #4 default recommendation |
 | **Suzume-1Bv0 / Suzume-1Bv0-SFT** | 1.2B (dense, 18L) | ~3 GB VRAM | Manual-only, **`[Text only]`**, MIT; loads official BF16 safetensors from [Suzume-1Bv0](https://huggingface.co/summerAIO/Suzume-1Bv0) or [Suzume-1Bv0-SFT](https://huggingface.co/summerAIO/Suzume-1Bv0-SFT) directly (12 Reservoir + 6 SWA-512 layers + CausalSDAMemory + TokenBinding, Japanese/English bilingual, model-card sampling with `no_repeat_ngram_size=3` by default) |

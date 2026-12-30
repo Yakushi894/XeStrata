@@ -762,7 +762,7 @@ bool PlainModel::prompt_warm_products(std::string& err) {
                     add_dnn(b.beta, 2 * HV);
                     add_dnn(b.ssm_out);
                 } else {
-                    add_dnn(b.q); add_dnn(b.k); add_dnn(b.v); add_dnn(b.o);
+                    add_dnn(b.q); add_dnn(b.k); add_dnn(b.v); add_dnn(b.o); add_dnn(b.attn_gate);
                 }
                 if (has_shared_ || dense_ || b.dense_ffn) {
                     if (!b.gu_all.iq) { add_dnn(b.sh_gate); add_dnn(b.sh_up); }
@@ -805,7 +805,7 @@ bool PlainModel::prompt_warm_products(std::string& err) {
             const bool shared = has_shared_ || dense_ || b.dense_ffn;
             if (!(b.recurrent ? (cold(b.qkv_all) || cold(b.qkv) || cold(b.z)) || cold(b.alpha, 2 * HV) || cold(b.beta, 2 * HV) ||
                                     cold(b.ssm_out)
-                              : cold(b.q) || cold(b.k) || cold(b.v) || cold(b.o)) &&
+                              : cold(b.q) || cold(b.k) || cold(b.v) || cold(b.o) || cold(b.attn_gate)) &&
                 !(shared && (cold(b.gu_all) || cold(b.sh_gate) || cold(b.sh_up) || cold(b.sh_down))))
                 continue;
             const int64_t l = bp == &mtp_ ? -1 : bp - blocks_.data();   // the MTP layer: nothing to bind
@@ -821,6 +821,7 @@ bool PlainModel::prompt_warm_products(std::string& err) {
                 warm(b.ssm_out, P.mix, 0, P.y);
             } else {
                 warm(b.q, P.qfull);
+                if (b.attn_gate.data != nullptr) warm(b.attn_gate, P.qfull);
                 warm(b.k, P.kraw);
                 warm(b.v, P.vcur);
                 warm(b.o, P.mix, 0, P.attn);
@@ -1194,7 +1195,7 @@ void PlainModel::prompt_dense_calibrate() {
 bool PlainModel::prompt_split_reserve() {
     int64_t n_out = spec_.n_embd;
     const Block& b = blocks_.front();
-    for (const W* w : {&b.qkv, &b.z, &b.ssm_out, &b.q, &b.k, &b.v, &b.o, &b.qkv_all, &b.gu_all, &b.sh_gate, &b.sh_up,
+    for (const W* w : {&b.qkv, &b.z, &b.ssm_out, &b.q, &b.k, &b.v, &b.o, &b.attn_gate, &b.qkv_all, &b.gu_all, &b.sh_gate, &b.sh_up,
                        &b.sh_down})
         if (w->data != nullptr) n_out = std::max<int64_t>(n_out, w->n_out);
     const int64_t split_rows =
@@ -2472,15 +2473,15 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 };
                 // C2/C3/C4: 16-bit output path (W8A8 BF16 via i8_gemm_bf16, FP8 BF16, or FP16 native_half) when downstream
                 // consumes the output once via typed `swiglu_pair_16` / `add_16` / `gated_fwht_f16_from_16`.
-                const bool half_rows = eff_half_sums && !hooked && !plamo_ && !loop && yskn_ == nullptr &&
+                const bool half_rows = eff_half_sums && !hooked && !plamo_ && !muse_ && !loop && yskn_ == nullptr &&
                                        rad_ == nullptr && T >= dense_native_rows_ && gm.half_ok(cs);
                 const bool lowp_16_rows =
-                    !fp32_ref && !hooked && !plamo_ && !loop && yskn_ == nullptr && rad_ == nullptr &&
+                    !fp32_ref && !hooked && !plamo_ && !muse_ && !loop && yskn_ == nullptr && rad_ == nullptr &&
                     T >= dense_native_rows_ &&
                     ((T >= prefill::Gemm::kLlmFp8Rows && gm.llm_fp8(cs, dense_)) ||
                      (T >= prefill::Gemm::kLlmW8a8Rows && gm.llm_w8a8_bf16(cs, dense_)));
                 const bool rad_16_rows =
-                    !fp32_ref && !hooked && !plamo_ && !loop && rad_ != nullptr &&
+                    !fp32_ref && !hooked && !plamo_ && !muse_ && !loop && rad_ != nullptr &&
                     ((eff_half_sums && gm.half_ok(cs)) ||
                      (T >= prefill::Gemm::kLlmFp8Rows && gm.llm_fp8(cs, dense_)) ||
                      (T >= prefill::Gemm::kLlmW8a8Rows && gm.llm_w8a8_bf16(cs, dense_)));
@@ -2944,6 +2945,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                 proj_hn(b.v, P.vcur);
                             }
                         }
+                        // muse-glimmer's gate from the same normed rows, after the T rows of queries
+                        if (b.attn_gate.data != nullptr) proj_hn(b.attn_gate, P.qfull + T * qw);
                     }
                     if (lr) {
                         add_lora(lr->attn_q, P.hn, N, P.qfull, qw, N, qw);
@@ -3178,6 +3181,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     if (has_gate_) {
                         k::native_qsa_gate_apply(P.attn, P.qfull, P.attn32, (int) (T * NH), (int) HD, cs);
                         ao = P.attn32;
+                    } else if (b.attn_gate.data != nullptr) {
+                        k::native_qsa_gate_apply_rows(P.attn, P.qfull + T * qw, P.attn32, T * NH * HD, cs);
+                        ao = P.attn32;
                     }
                     apart(13);   // flash_attn_select / dense attn + FWHT + gate
                     if (b.o.iq != nullptr) {
@@ -3271,7 +3277,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     prefill::add_16(prefill::ActSlot{P.x, 0}.bind(prefill::ActDtype::FP32, T, N),
                                     prefill::ActSlot{P.mix, 0}.bind(mix_dt, T, N), cs);
                 } else if (b.attn_post != nullptr) {   // plamo3: the mixer's output normed before the add
-                    k::native_qsa_rms_norm_weighted(P.mix, b.attn_post, P.hn, (int) N, (int) T, eps, cs);
+                    k::native_qsa_rms_norm_weighted(P.mix, b.attn_post, P.hn, (int) N, (int) T, (float) s.block_post_eps(), cs);
                     k::add_inplace(P.x, P.hn, T * N, cs);
                 } else if (ffn_norm_ready) {
                     add_norm_fwht(P.mix, b.post_norm, nullptr);
@@ -3394,7 +3400,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                     k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
                                     if (s.physical_layer(l) == s.mhc_end - 1) k::glm5_hc_mean(P.g_hs, P.x, N, T, cs, 2);
                                 } else if (b.ffn_post != nullptr) {
-                                    k::native_qsa_rms_norm_weighted(P.moe_out, b.ffn_post, P.hn, (int) N, (int) T, eps, cs);
+                                    k::native_qsa_rms_norm_weighted(P.moe_out, b.ffn_post, P.hn, (int) N, (int) T, (float) s.block_post_eps(), cs);
                                     k::add_inplace(P.x, P.hn, T * N, cs);
                                 } else {
                                     add_ffn_out();
@@ -3497,7 +3503,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
                         if (s.physical_layer(l) == s.mhc_end - 1) k::glm5_hc_mean(P.g_hs, P.x, N, T, cs, 2);
                     } else if (b.ffn_post != nullptr) {   // plamo3: the FFN's output normed before the add
-                        k::native_qsa_rms_norm_weighted(P.moe_out, b.ffn_post, P.hn, (int) N, (int) T, eps, cs);
+                        k::native_qsa_rms_norm_weighted(P.moe_out, b.ffn_post, P.hn, (int) N, (int) T, (float) s.block_post_eps(), cs);
                         k::add_inplace(P.x, P.hn, T * N, cs);
                     } else {
                         add_ffn_out();
@@ -4682,7 +4688,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         prefill::add_16(prefill::ActSlot{P.x, 0}.bind(prefill::ActDtype::FP32, T, N),
                                         prefill::ActSlot{P.mix, 0}.bind(mix_dt, T, N), cs);
                     } else if (b.attn_post != nullptr) {
-                        k::native_qsa_rms_norm_weighted(P.mix, b.attn_post, P.hn, (int) N, (int) T, eps, cs);
+                        k::native_qsa_rms_norm_weighted(P.mix, b.attn_post, P.hn, (int) N, (int) T, (float) s.block_post_eps(), cs);
                         k::add_inplace(P.x, P.hn, T * N, cs);
                     } else {
                         k::add_inplace(P.x, P.mix, T * N, cs);

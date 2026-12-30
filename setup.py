@@ -7005,7 +7005,7 @@ def gguf_dir_renamed(shards: list, fam: dict, model: str) -> None:
 
 CUSTOM = "custom"                                      # the family of a model from the user's own files (--gguf)
 # the architectures the plain engine runs (plain_generate.cpp) besides Qwen3.8-Flash-Next's qwen4exp
-PLAIN_ARCHS = ("qwen35moe", "qwen35", "qwen3moe", "glm5-next", "gigachat4", "glm5next")
+PLAIN_ARCHS = ("qwen35moe", "qwen35", "qwen3moe", "glm5-next", "gigachat4", "muse-glimmer", "glm5next")
 # the last: GLM's other spelling
 
 
@@ -7406,6 +7406,13 @@ def custom_info(shards: list, mid: str) -> dict:
     if arch == "qwen35":                               # dense: every weight in VRAM, its K/V a token beside them
         attn = int(key("block_count")) // max(1, int(key("full_attention_interval", 4)))
         info.update(dense=True, kv_bytes=attn * 2 * int(key("attention.head_count_kv")) *
+                    int(key("attention.key_length")) * 2)
+    if arch == "muse-glimmer":                         # dense: the full-attention layers' K/V grows with the context
+        # (the sliding-window ones' is a ring of a few thousand cells: under DENSE_MARGIN_GB's room)
+        swa = meta.get(f"{arch}.attention.sliding_window_pattern")
+        blocks = int(key("block_count"))
+        full = sum(not x for x in swa) if isinstance(swa, list) and swa else (blocks + 3) // 4
+        info.update(dense=True, kv_bytes=full * 2 * int(key("attention.head_count_kv")) *
                     int(key("attention.key_length")) * 2)
     return info
 
@@ -12033,7 +12040,7 @@ def plain_rope_extend(family: str, fam: dict) -> bool:
     if family in ("llmjp", "gigachat4"):
         return False
     arch = FAMILIES.get(family, {}).get("arch") if family == CUSTOM else None
-    return not (family == "glm53" or arch in ("glm5-next", "glm5next", "gigachat4"))
+    return not (family == "glm53" or arch in ("glm5-next", "glm5next", "gigachat4", "muse-glimmer"))
 
 
 def plain_kv_takes(family: str) -> tuple:
@@ -12044,6 +12051,8 @@ def plain_kv_takes(family: str) -> tuple:
     fam = FAMILIES.get(family, {})
     if family in ("glm53", "gigachat4") or arch in ("glm5-next", "glm5next", "gigachat4"):
         return ("fp16",)
+    if arch == "muse-glimmer":                         # its sliding-window rings take no rotated form
+        return ("fp16", "int8")
     # Inkling-2-Mini / Usuzumi / ERNIE-5.5: the engine takes no rotated midrise i6r/i4r for them (native formats only)
     native = (family.startswith("inkling") or fam.get("usuzumi") or fam.get("ernie55")
               or arch in ("inkling2_loop", "ernie5_5_moe"))

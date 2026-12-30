@@ -90,6 +90,7 @@ Thinking Machines の 1.8B 稼働モデル（128 エキスパート、3 周ル�
 | **Ornith-1.5** | 35B（稼働 3B） | RAM 21〜80 GB | **`[画像入力対応]`**。小 RAM PC 向け |
 | **llm-jp-4.1** | 32B（稼働 3B） | RAM 30〜73 GB | 日本語・英語向け思考モデル |
 | **Qwen3.6-35B-A3B** | 35B（稼働 3B） | RAM 31〜46 GB | **`[画像入力対応]`**。小 RAM PC 向け思考モデル |
+| **Muse-Glimmer-1.5-30B** | 30B（dense、52L） | VRAM 24 GB で UD-Q4_K_XL〜UD-Q5_K_XL | 手持ちの GGUF を `--gguf` で指定。テキストのみ。思考の強さ low / medium / high / xhigh とツール呼び出しに対応。より大きい量子化は一部のブロックを CPU に置く（`--gpu-layers`）。NVFP4 の GGUF は読めない |
 | **Qwen3.5-9B** | 9B（密） | RAM 8 GB + VRAM 8〜20 GB | **`[画像入力対応]`**。全重みを GPU 常駐 |
 | **Qwen3.5-2B / 0.8B** | 2B / 0.8B（密） | RAM 4〜8 GB / VRAM 2〜6 GB | **`[画像入力対応]`**（CPU 専用時はテキスト限定）。通常推薦 4 位 |
 | **Suzume-1Bv0 / Suzume-1Bv0-SFT** | 1.2B（密・18 層） | VRAM 約 3 GB | 手動選択専用・**`[テキスト専用]`**・MIT。[Suzume-1Bv0](https://huggingface.co/summerAIO/Suzume-1Bv0) / [Suzume-1Bv0-SFT](https://huggingface.co/summerAIO/Suzume-1Bv0-SFT) の公式 BF16 safetensors を直接読込。Reservoir 12 層 + SWA-512 6 層 + CausalSDAMemory + TokenBinding、日英バイリンガル、推奨サンプリング（`no_repeat_ngram_size=3` 含む）既定適用 |

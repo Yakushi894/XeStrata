@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import html
 import json
 import logging
 import mimetypes
@@ -89,7 +90,9 @@ class ChatTemplate:
         self.source = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", keep_thinking_switch(raw_src))
         self.template = env.from_string(self.source)
         # the Harmony format's templates (llm-jp-4.1, GPT-OSS): its replies are channels, read by HarmonyParser
-        self.harmony = "<|channel|>" in self.source
+        # Muse-Glimmer's: the same frame, a message's recipient in place of a channel, read by RecipientParser
+        self.recipients = "assistant to=self<|message|>" in self.source
+        self.harmony = "<|channel|>" in self.source or self.recipients
         # the tools as OpenAI sends them ({"type": "function", "function": {...}}) where the template unwraps them
         # itself; otherwise their inner objects, as Qwen's templates read them
         self.wrapped_tools = re.search(r"tool\.function\b|tool\[['\"]function['\"]\]", self.source) is not None
@@ -118,6 +121,8 @@ class ChatTemplate:
             return {"levels": ["none", "low", "medium", "high"], "default": inkling_dialect.normalize_effort(None)}
         if self.call_form == "glm":
             return {"levels": ["none", "low", "high", "max"], "default": "max"}
+        if self.recipients:          # its template's low, medium, high and xhigh, the last its default
+            return {"levels": ["none", "low", "medium", "high", "xhigh"], "default": "xhigh"}
         if self.harmony:
             return {"levels": ["none", "low", "medium", "high"], "default": "medium"}
         if self.qwen4_efforts:
@@ -138,7 +143,10 @@ class ChatTemplate:
                                                                     and not _text_of(m.get("content")).strip()
                                                                     and not _has_image(m.get("content"))
                                                                     and not m.get("tool_calls"))]
-        if self.harmony:   # as llama.cpp's LLM-jp-4.1 path: the reasoning in the field the template reads, `thinking`,
+        if self.recipients:
+            messages = named_tool_results(messages)
+        elif self.harmony:
+            # as llama.cpp's LLM-jp-4.1 path: the reasoning in the field the template reads, `thinking`,
             # and no content beside the calls of a turn that made them
             adjusted = []
             for m in messages:
@@ -162,6 +170,9 @@ class ChatTemplate:
         if self.call_form == "glm":        # its efforts: low, high and max (the default), taken by name
             effort = kwargs.get("reasoning_effort")
             kwargs = {**kwargs, "reasoning_effort": {"low": "low", "medium": "high", "high": "high"}.get(str(effort))}
+        elif self.recipients:              # its four efforts by name; no thinking is the lowest and an empty message
+            if kwargs.get("enable_thinking", True) is False:
+                kwargs = {**kwargs, "reasoning_effort": "low"}
         elif self.harmony and kwargs.get("reasoning_effort") == "xhigh":   # Harmony's efforts: low, medium and high
             kwargs = {**kwargs, "reasoning_effort": "high"}
         elif self.qwen4_efforts:
@@ -192,7 +203,7 @@ class ChatTemplate:
                 and text.endswith(HARMONY_TURN)):
             # Harmony has no switch for thinking: an empty analysis message, so the model goes on with the final
             # answer or a call (a forced final channel would leave it no call)
-            text += HARMONY_NO_THINKING + HARMONY_TURN
+            text += (RECIPIENT_NO_THINKING if self.recipients else HARMONY_NO_THINKING) + HARMONY_TURN
         return text
 
     def _detect_caps(self) -> dict[str, bool]:
@@ -219,7 +230,8 @@ class ChatTemplate:
             messages = [user, {"role": "assistant", "content": "",
                                "tool_calls": [{"function": call} for call in calls]}]
             replies = [f"strata_caps_result_{i}" for i in range(count)]
-            messages += [{"role": "tool", "content": reply} for reply in replies] + [user]
+            messages += [{"role": "tool", "content": reply, "name": f"strata_caps_call_{i}"}
+                         for i, reply in enumerate(replies)] + [user]
             prompt = render(messages, tools)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
@@ -230,7 +242,9 @@ class ChatTemplate:
                 bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
                                     prompt, re.S)
             try:
-                parsed = [parse_tool_call(body) for body in bodies]
+                parsed = [parse_atem_call(body) for body in re.findall(
+                    r'(<atem:invoke name="strata_caps_call_.*?</atem:invoke>)', prompt, re.S)] if self.recipients \
+                    else [parse_tool_call(body) for body in bodies]
             except ValueError:
                 return False
             return [{"name": call.name, "arguments": call.arguments} for call in parsed] == calls \
@@ -238,9 +252,10 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
-        form_tag = "<arg_key>" if self.call_form == "glm" else "<function="
+        form_tags = ("<atem:function_calls>", "<atem:invoke") if self.recipients else \
+            ("<tool_call>", "<arg_key>" if self.call_form == "glm" else "<function=")
         return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", form_tag)),
+                                      ("strata_caps_call_0", "strata_caps_description", *form_tags)),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -2021,6 +2036,9 @@ class HarmonyParser:
     LLM-jp-4.1 parser (common/parsers/llm-jp-harmony.cpp): a space after a special token is the tokenizer's, and
     parallel calls are consecutive messages, each ended by <|end|>."""
 
+    ENDS: tuple[str, ...] = HARMONY_ENDS
+    SPACED = True
+
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, **_):
         self.thinking = thinking
         self.names = {t.get("name") for t in tools or []}
@@ -2079,13 +2097,13 @@ class HarmonyParser:
                     return out       # the header is still arriving
                 self._header(self.buf[:at])
                 self.buf = self.buf[at + len(HARMONY_MESSAGE):]
-                self.head, self.lead = False, True
+                self.head, self.lead = False, self.SPACED
                 continue
             if self.lead:
                 if self.buf.startswith(" "):
                     self.buf = self.buf[1:]
                 self.lead = False
-            ends = [(self.buf.find(e), e) for e in HARMONY_ENDS if e in self.buf]
+            ends = [(self.buf.find(e), e) for e in self.ENDS if e in self.buf]
             if ends:
                 at, tag = min(ends)
                 out += self._body_event(self.buf[:at])
@@ -2094,7 +2112,7 @@ class HarmonyParser:
                 continue
             # hold back a tail that could start a terminator
             keep = 0
-            for e in HARMONY_ENDS:
+            for e in self.ENDS:
                 for k in range(min(len(e) - 1, len(self.buf)), 0, -1):
                     if self.buf.endswith(e[:k]):
                         keep = max(keep, k)
@@ -2117,6 +2135,102 @@ class HarmonyParser:
                 self.to, self.args = None, ""
         elif self.buf.strip() and HARMONY_MESSAGE not in self.buf:
             self.buf = ""            # an unfinished header carries no text
+        return out
+
+
+# ------------------------------------------------------------------------------------------------ recipients
+RECIPIENT_ENDS = ("<|eom|>", "<|eot|>")
+RECIPIENT_NO_THINKING = " to=self<|message|><|eom|>"
+
+
+def named_tool_results(messages: list[dict]) -> list[dict]:
+    """Muse-Glimmer's template heads a tool's result with the function's name; the call ids it would find it by are
+    gone by then (_order_chat_tool_results), so a run of results takes the names of the calls before it in order."""
+    out: list[dict] = []
+    names: list = []
+    for m in messages:
+        if m.get("role") != "tool":
+            names = [(c.get("function") or {}).get("name") for c in m.get("tool_calls") or []]
+        else:
+            name = names.pop(0) if names else None
+            if name and not m.get("name"):
+                m = {**m, "name": name}
+        out.append(m)
+    return out
+
+
+def parse_atem_call(body: str, schemas: dict | None = None) -> ToolCall:
+    """`<atem:invoke name="NAME">` and its `<atem:parameter name="P">VALUE</atem:parameter>` -> ToolCall (Muse-Glimmer's
+    call form).  A value is the text as it stands (no newline is trimmed), decoded where the tool's schema says the
+    parameter is not a string, as parse_tool_call does; names are written with XML's entities."""
+    m = re.search(r'<atem:invoke\s+name="([^"]*)"\s*>', body)
+    if m is None:
+        raise ValueError("malformed tool call: " + body[:80])
+    name = html.unescape(m.group(1)).strip()
+    if not name:
+        raise ValueError("a tool call without a name")
+    schema = (schemas or {}).get(name)
+    props = _properties(schema)
+    root = schema.get("parameters") if isinstance(schema, dict) else None
+    args = {}
+    # a value ends at the closer before the next parameter or the call's end, so one that quotes a closer stays whole
+    for p in re.finditer(r'<atem:parameter\s+name="([^"]*)"\s*>(.*?)</atem:parameter>'
+                         r'(?=\s*(?:<atem:parameter\s|</atem:invoke>))', body[m.end():], re.S):
+        key = html.unescape(p.group(1))
+        v = _argument_value(p.group(2), props.get(key), root)
+        if v is not _SKIP:
+            args[key] = v
+    return ToolCall(name=name, arguments=args)
+
+
+class RecipientParser(HarmonyParser):
+    """The output parser of Muse-Glimmer's format: Harmony's frame with a recipient in place of a channel.  After the
+    generation prompt the model writes messages `[<|start|>assistant] to=RECIPIENT<|message|>BODY` ended by <|eom|>
+    (more follow) or <|eot|> (the turn's end): `self` is the reasoning, `user` and `commentary` the answer, any other
+    a tool, its body one `<atem:function_calls>` block; parallel calls are consecutive messages."""
+    ENDS = RECIPIENT_ENDS
+    SPACED = False                   # no space of the tokenizer's after <|message|>
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, **kw):
+        super().__init__(thinking=thinking, tools=tools, **kw)
+        self.schemas = {t.get("name"): t for t in tools or []}
+
+    @property
+    def state(self) -> str:
+        if self.head:                # no message yet: the reasoning, which comes first
+            return "content" if self.channel in ("user", "commentary") or not self.thinking else "reasoning"
+        if self.to is not None:
+            return "call"
+        return "reasoning" if self.channel == "analysis" else "content"
+
+    def _header(self, text: str) -> None:
+        m = re.search(r"\bto=(\S+)", text)
+        to = m.group(1) if m else "user"
+        self.to = None
+        if to == "self":
+            self.channel = "analysis"
+        elif to in ("user", "commentary"):
+            if self.channel == "commentary" and to == "user":
+                self.gap = True      # an update before the answer: a paragraph of its own
+            self.channel = to
+        else:
+            self.to, self.channel = to, "call"
+
+    gap = False
+
+    def _body_event(self, text: str) -> list[Event]:
+        if text and self.gap and self.to is None:
+            self.gap, text = False, "\n\n" + text
+        return super()._body_event(text)
+
+    def _end_message(self) -> list[Event]:
+        out: list[Event] = []
+        if self.to is not None:
+            try:
+                out.append(Event("tool_call", call=parse_atem_call(self.args, self.schemas)))
+            except ValueError:       # not a call: the text it is
+                out.append(Event("content", self.args))
+        self.head, self.to, self.args = True, None, ""
         return out
 
 

@@ -53,4 +53,8 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
                            int n_head, int head_dim, void* stream, uint16_t* out16 = nullptr,
                            bool gate_bf16 = false);
 
+// The same with the gate in rows of its own (muse-glimmer's attn_gate): output[i] = attn[i] * sigmoid(gate[i]) over
+// `n` values.  Exact output == attn is supported.
+void native_qsa_gate_apply_rows(const float* attn, const float* gate, float* output, int64_t n, void* stream);
+
 } // namespace strata::kernels

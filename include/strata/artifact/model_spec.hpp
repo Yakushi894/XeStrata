@@ -44,7 +44,7 @@ namespace strata {
 
 enum class ModelArch {
     Qwen4Exp, Qwen35Moe, Qwen3Moe, Glm5Next, Qwen35, Plamo3, Qwen3, Inkling2Loop, SenseNovaLoop, GigaChat4, Ernie55,
-    NemotronH, DeepseekV2, Suzume
+    NemotronH, DeepseekV2, Suzume, MuseGlimmer
 };
 
 /// Per-layer block role for single-mixer hybrid architectures (e.g. nemotron_h / nemotron_h_moe).
@@ -81,12 +81,24 @@ struct ModelSpec {
     int64_t swa_window = 0;
     std::vector<bool> swa;                ///< block_count entries, all false without a window
     double rope_base_swa = 0;
+
+    // muse-glimmer (Muse-Glimmer 1.5): the embedding rows RMS-normed without a weight, the norms after the attention
+    // and the FFN with their own epsilon, the attention's output times the sigmoid of a matrix of its own
+    // (attn_gate), and the logits scaled before the soft cap (final_logit_softcap below)
+    bool embd_rms_norm = false;
+    double post_norm_eps = 0;             ///< 0: rms_eps
+    double logit_scale = 1;
+    bool rope_swa_only = false;           ///< the full-attention layers have no RoPE (llama.cpp's rope_pattern)
+    /// The file's Q and K rows are for RoPE over neighbouring dims (2i, 2i + 1), llama.cpp's LLAMA_ROPE_TYPE_NORM; the
+    /// kernels here rotate the halves (i, i + n_rot / 2), so the loaders reorder those rows (rope_rows.hpp)
+    bool rope_neighbours = false;
+    double block_post_eps() const { return post_norm_eps > 0 ? post_norm_eps : rms_eps; }
     /// True when trunk layer `l` is a sliding-window layer.
     bool layer_swa(int64_t l) const { return swa_window > 0 && l >= 0 && l < (int64_t) swa.size() && swa[(size_t) l]; }
     /// A dense model: a SwiGLU FFN in every block and no experts.
     bool dense() const {
         return arch == ModelArch::Qwen35 || arch == ModelArch::Plamo3 || arch == ModelArch::Qwen3 ||
-               arch == ModelArch::SenseNovaLoop || arch == ModelArch::Suzume;
+               arch == ModelArch::SenseNovaLoop || arch == ModelArch::Suzume || arch == ModelArch::MuseGlimmer;
     }
 
     // inkling2_loop (Inkling-2-Mini).  No RoPE: the relative-position bias carries the positions.  The GGUF's keys
@@ -453,6 +465,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     else if (A == "qwen3moe") s.arch = ModelArch::Qwen3Moe;
     else if (A == "glm5-next" || A == "glm5next") s.arch = ModelArch::Glm5Next;
     else if (A == "plamo3") s.arch = ModelArch::Plamo3;
+    else if (A == "muse-glimmer") s.arch = ModelArch::MuseGlimmer;
     // Qwen3 and Qwen3-VL's language part (the image models' text encoders): every layer full attention, dense
     else if (A == "qwen3" || A == "qwen3vl") s.arch = ModelArch::Qwen3;
     else if (A == "inkling2_loop" || A == "inkling2") s.arch = ModelArch::Inkling2Loop;
@@ -461,7 +474,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     else if (A == "nemotron_h_moe" || A == "nemotron_h") s.arch = ModelArch::NemotronH;
     else {
         err = "architecture '" + A + "' is not supported (qwen4exp, qwen35moe, qwen35, qwen3moe, glm5-next, plamo3, "
-              "qwen3, qwen3vl, inkling2_loop, sensenova_loop, gigachat4, ernie55, ernie5_5, nemotron_h_moe, nemotron_h)";
+              "muse-glimmer, qwen3, qwen3vl, inkling2_loop, sensenova_loop, gigachat4, ernie55, ernie5_5, nemotron_h_moe, nemotron_h)";
         return false;
     }
 
@@ -545,9 +558,12 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     // llama.cpp's plamo3.cpp: a window makes every layer a sliding-window one but each pattern-th (the pattern's
     // last, il % n < n - 1: set_swa_pattern without dense_first), 8 when the file writes no pattern
     s.swa.assign((size_t) n_all, false);
-    if (s.arch == ModelArch::Plamo3) {
+    if (s.arch == ModelArch::Plamo3 || s.arch == ModelArch::MuseGlimmer) {
+        // muse-glimmer.cpp: the sliding-window layers rotate with the file's base unless it writes a second one, the
+        // full ones not at all (rope_swa_only below), and every 4th layer is a full one when the file writes no pattern
+        const bool muse = s.arch == ModelArch::MuseGlimmer;
         s.swa_window = spec_int(g, A, "attention.sliding_window");
-        s.rope_base_swa = spec_num(g, A, "rope.freq_base_swa", 10000.0);
+        s.rope_base_swa = spec_num(g, A, "rope.freq_base_swa", muse ? s.rope_base : 10000.0);
         if (s.swa_window > 0) {
             std::vector<double> pat;
             const MetaValue* pv = spec_get(g, A, "attention.sliding_window_pattern");
@@ -558,7 +574,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
                 }
                 for (int64_t i = 0; i < n_all; ++i) s.swa[(size_t) i] = pat[(size_t) i] != 0;
             } else {
-                const int64_t n = spec_int(g, A, "attention.sliding_window_pattern", 8);
+                const int64_t n = spec_int(g, A, "attention.sliding_window_pattern", muse ? 4 : 8);
                 for (int64_t i = 0; i < n_all; ++i) s.swa[(size_t) i] = n == 0 || i % n < n - 1;
             }
         }
@@ -702,6 +718,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     case ModelArch::Suzume:
     case ModelArch::Qwen3Moe:
     case ModelArch::Plamo3:
+    case ModelArch::MuseGlimmer:
     case ModelArch::Qwen3:
     case ModelArch::Inkling2Loop:
     case ModelArch::Ernie55:
@@ -811,6 +828,23 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
             err = A + ": needs kda.head_dim, attention.q_lora_rank and attention.kv_lora_rank";
             return false;
         }
+    } else if (s.arch == ModelArch::MuseGlimmer) {
+        s.embd_rms_norm = true;
+        s.rope_swa_only = true;       // muse-glimmer.cpp: rope_pattern = is_swa
+        s.rope_neighbours = true;     // llama_model_rope_type: LLAMA_ROPE_TYPE_NORM
+        s.post_norm_eps = 1e-8;   // muse-glimmer.cpp's constant for post_attention_norm and post_ffw_norm
+        s.logit_scale = spec_num(g, A, "logit_scale", 1.0);
+        s.final_logit_softcap = spec_num(g, A, "final_logit_softcapping");
+        if (!std::isfinite(s.logit_scale) || s.logit_scale <= 0.0 || !std::isfinite(s.final_logit_softcap) ||
+            s.final_logit_softcap < 0.0) {
+            err = A + ": logit_scale must be finite and positive, final_logit_softcapping finite and non-negative";
+            return false;
+        }
+        if (s.n_nextn > 0) {
+            err = A + ": MTP layers are not supported";
+            return false;
+        }
+        if (s.rope_base <= 0) { err = "missing " + A + ".rope.freq_base"; return false; }
     } else if (s.arch == ModelArch::GigaChat4) {
         s.final_logit_softcap = spec_num(g, A, "final_logit_softcapping");
         if (!std::isfinite(s.final_logit_softcap) || s.final_logit_softcap < 0.0) {

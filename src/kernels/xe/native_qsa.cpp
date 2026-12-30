@@ -277,4 +277,14 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
     });
 }
 
+void native_qsa_gate_apply_rows(const float* attn, const float* gate, float* output, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if (attn == nullptr || gate == nullptr || output == nullptr)
+        throw std::invalid_argument("native_qsa_gate_apply_rows: null buffer");
+    queue_for(stream).parallel_for(sycl::range<1>((std::size_t) n), [=](sycl::id<1> id) {
+        const std::size_t i = id[0];
+        output[i] = attn[i] * (1.0f / (1.0f + sycl::exp(-gate[i])));
+    });
+}
+
 }  // namespace strata::kernels

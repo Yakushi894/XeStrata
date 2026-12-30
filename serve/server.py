@@ -73,11 +73,11 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.sh) as well as a module
 SETUP_CMD = "xestrata" if (ROOT / "PACKAGED").is_file() else "./setup.sh"   # a deb or rpm package's command (setup.py)
 from serve.frontend import (CALL_START, THINK_END, ChatTemplate, Event, GlmOutputParser, HarmonyParser,  # noqa: E402
-                            OutputParser, ToolCall, allowed_tools, anthropic_format, anthropic_to_messages,
-                            anthropic_tools, custom_tool_names, forced_call, images_of, legacy_function_call,
-                            legacy_functions,
-                            literal_tags, thinking_signature, mark_think_literals,
-                            openai_to_messages, require_messages, tool_choice_of, unmark_think_literals)
+                            RecipientParser, OutputParser, ToolCall, allowed_tools, anthropic_format,
+                            anthropic_to_messages, anthropic_tools, custom_tool_names, forced_call, images_of,
+                            legacy_function_call, legacy_functions, literal_tags, thinking_signature,
+                            mark_think_literals, openai_to_messages, require_messages, tool_choice_of,
+                            unmark_think_literals)
 from serve.mcp import McpCancelled, McpHub, hub_from_config  # noqa: E402
 from serve import hardware, option_values, runconfig, sampling  # noqa: E402
 from serve import places  # noqa: E402
@@ -8994,7 +8994,8 @@ class Service:
                 budget = max(1, max_new - reserve)
         reader = GlmOutputParser if getattr(self.template, "call_form", "qwen") == "glm" else OutputParser
         # the Inkling reader wraps the parser and forwards its attributes; it shares no type with these two readers
-        parser: Any = (HarmonyParser(thinking=thinking, tools=tools) if harmony else
+        parser: Any = (RecipientParser(thinking=thinking, tools=tools) if getattr(self.template, "recipients", False)
+                       else HarmonyParser(thinking=thinking, tools=tools) if harmony else
                        reader(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                               recover=self.tool_call_recovery, declared_only=declared_only,
                               # #4622: well-formed call of an undeclared name is a call too, opt-in as deferred tool
@@ -16555,6 +16556,9 @@ MODEL_CARD_SAMPLING = {
     "glm5": {"thinking": {"temperature": 1.0, "top_p": 0.95}, "instruct": {"temperature": 1.0, "top_p": 0.95}},
     # GigaChat 4 37B-A4B: its model card's Instant and Reasoning sampling
     "gigachat4": {"thinking": {"temperature": 1.0, "top_p": 0.95}, "instruct": {"temperature": 1.0, "top_p": 0.95}},
+    # Muse-Glimmer: its GGUF's general.sampling keys
+    "muse": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+             "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64}},
     # Inkling-2-Mini (#7092, upstream 09d8afb1ab): generation_config.json specifies temperature 1.0
     "inkling2_loop": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
     "inkling2": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
@@ -16605,6 +16609,8 @@ def card_family(cfg: dict) -> str | None:
         return "gigachat4"
     if name.startswith("suzume"):
         return "suzume"
+    if name.startswith("muse"):
+        return "muse"
     return None
 
 

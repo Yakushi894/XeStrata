@@ -1588,6 +1588,21 @@ int main(int argc, char** argv) try {
         // f32 sigmoid and multiply: a few ulp of the device's exp and the two roundings
         report("native_qsa_gate_apply vs the double reference", gworst, "max rel");
         if (!(gworst <= 1e-6)) { std::printf("    *** over 1e-6 ***\n"); ++g_bad; }
+        {   // the same gate in rows of its own (muse-glimmer), in place
+            std::vector<float> rows((size_t) (NH * HD));
+            for (int64_t h = 0; h < NH; ++h)
+                std::copy_n(q_full.begin() + (h * 2 + 1) * HD, HD, rows.begin() + h * HD);
+            Dev<float> drows;
+            drows.put(rows);
+            strata::kernels::native_qsa_gate_apply_rows(dattnf.p, drows.p, dattnf.p, NH * HD, cs_idx);
+            check(strata::gpu::stream_sync(cs_idx), "sync");
+            const std::vector<float> got = dattnf.get((size_t) NH * HD);
+            double worst = 0;
+            for (size_t i = 0; i < gwant.size(); ++i)
+                worst = std::max(worst, std::fabs((double) got[i] - gwant[i]) / std::max(std::fabs(gwant[i]), 1e-30));
+            report("native_qsa_gate_apply_rows vs the double reference", worst, "max rel");
+            if (!(worst <= 1e-6)) { std::printf("    *** over 1e-6 ***\n"); ++g_bad; }
+        }
 
         auto sep_gate = [&](const std::string& name, const Alt& a) {
             const std::vector<double> alt = ref_gate(attn, qf64, NH, HD, a);

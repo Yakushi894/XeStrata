@@ -1177,6 +1177,7 @@ private:
         /// the fused [q | k | v] and [gate | up] matrices q, k, v, sh_gate and sh_up are row ranges of, and whether the
         /// layer is a sliding-window one
         const float *attn_post = nullptr, *ffn_post = nullptr;
+        W attn_gate;                                          ///< muse-glimmer: the attention output's gate, a matrix of its own
         W qkv_all, gu_all, beta_alpha_all;
         W prompt_qkv, prompt_gu;                             // load-time GGUF packs; decode uses the row views
         W hc_attn_fn, hc_ffn_fn;
@@ -1804,8 +1805,9 @@ private:
     int64_t nkv_ = 0;                ///< the attention blocks' K/V heads (the same in every one)
     bool has_gate_ = false;          ///< the attention's output gate: [q | gate] per head (qwen35moe)
     bool has_shared_ = false;        ///< the gated shared expert (qwen35moe)
-    bool dense_ = false;             ///< a dense FFN in every block and no experts (qwen35, plamo3)
+    bool dense_ = false;             ///< a dense FFN in every block and no experts (qwen35, plamo3, muse-glimmer)
     bool plamo_ = false;             ///< plamo3: fused products, norms after the mixer and the FFN, sliding windows
+    bool muse_ = false;              ///< muse-glimmer: plamo3's norms and windows, separate products, attn_gate
     bool nemotron_ = false;          ///< nemotron_h / nemotron_h_moe: single-mixer Mamba-2 + NoPE Attention + 2-proj ReLU^2 MoE
     strata::kernels::Mamba2Params mamba2_params() const {
         strata::kernels::Mamba2Params p;
