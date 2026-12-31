@@ -11936,6 +11936,10 @@ int main(int argc, char** argv) {
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
         bool live_wss = false;
+        // the last request was cancelled while its prompt was read: the session is between two chunks (live_ok is
+        // false), but its checkpoints and the cells below them are good (rewind_cut)
+        bool live_cut = false;
+        int64_t cut_base = 0;   // the deepest checkpoint that request started with: what its conversation had before it
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         bool repair_l1 = false;
@@ -12395,7 +12399,41 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // A prompt read that was cancelled leaves nothing to continue from but its checkpoints.  The next turn of the same
+        // conversation mounts one of them; a switch to another conversation used to drop them all, with the conversation
+        // that had been taken out of the cache for that request.  Before such a switch the session goes back to the
+        // deepest checkpoint, and is parked from there like any other.
+        auto rewind_cut = [&] {
+            if (!live_cut) return;
+            live_cut = false;
+            if (live_ok || nan_flush || checks.empty() || !conversations.enabled()) return;
+            const ConvCheckpoint& c = *std::max_element(
+                checks.begin(), checks.end(),
+                [](const ConvCheckpoint& a, const ConvCheckpoint& b) { return a.ids.size() < b.ids.size(); });
+            if (!conversations.wants((int64_t) c.ids.size()) || c.stage_parts.size() != stages.size() ||
+                conversations.holds(c.ids, c.imgs, cvec_cached, loop_cached))
+                return;
+            bool ok = checkpoint_restore(c, ss, g, main_cs) && strata::gpu::stream_sync(main_cs);
+            for (size_t i = 0; ok && i < stages.size(); ++i) {
+                const strata::core::OnDevice on(stages[i]->dev);
+                ok = checkpoint_restore(c.stage_parts[i], stages[i]->ss, g, stages[i]->stream) &&
+                     strata::gpu::stream_sync(stages[i]->stream);
+            }
+            if (!ok) {   // as before: nothing to park, and the request sets the session's state itself
+                std::fprintf(stderr, "xestrata serve: conversation cache: the cancelled conversation could not go back to "
+                                     "its checkpoint at %zu tokens; it is not parked\n", c.ids.size());
+                return;
+            }
+            if (use_mtp && mtp.loaded()) mtp.kv_restore((int64_t) c.ids.size());
+            live = c.ids;
+            live_imgs = c.imgs;
+            live_ok = true;
+            live_wss = wss_mgr.active();
+            std::fprintf(stderr, "xestrata serve: conversation cache: the cancelled conversation goes back to its "
+                                 "checkpoint at %zu tokens to be parked\n", live.size());
+        };
         auto park_current = [&](size_t held) -> bool {
+            rewind_cut();
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
             return park_source(ParkSource{live, live_imgs, checks, cvec_cached, loop_cached, ss, mtp.kv_state(), true, "", live_origin}, held);
         };
@@ -16791,6 +16829,10 @@ int main(int argc, char** argv) {
             // dozen tokens, cheaper to read than the prefix's whole K/V is to copy to the host - so it is not parked:
             // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
             if (incoming || borrow) slot_source = -1;
+            // The same conversation goes on without the cancelled message: only that message is lost, nothing to park.
+            if (!incoming && !borrow && slot_source < 0 && (next_turn || (cut_base > 0 && resume >= cut_base)))
+                live_cut = false;
+            rewind_cut();
             bool pin_sibling = false;
             if (!orphaned_image && req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
                 resume == req_pin && live_ok)
@@ -17012,6 +17054,9 @@ int main(int argc, char** argv) {
                              return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
                          }), checks.end());
             live_ok = false;   // until this request has finished, the session is in between
+            live_cut = false;
+            cut_base = 0;
+            for (const ConvCheckpoint& c : checks) cut_base = std::max(cut_base, (int64_t) c.ids.size());
             // the elastic K/V: the outgoing session is parked and this request rewrites every cell from `resume` on,
             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
             if (kvg.on) {
@@ -20302,6 +20347,9 @@ int main(int argc, char** argv) {
                     live_wss = false;
                     if (mtp_desynced) session_draft_ring = 0;
                 }   // #879 / R17 (the next request's start drops the rest)
+            } else {
+                // (a read that gave way to another request goes on from its batch slot)
+                live_cut = o.prompt_cache > 0 && yielded_at < 0 && !nf_hit && !mtp_desynced && !flex_active;
             }
             static const bool state_hash = strata::env_get("STATE_HASH") != nullptr;
             if (state_hash && !cancelled && o.prompt_cache > 0) {   // every finished request, ckpt=0 too (parity gates)
@@ -20621,6 +20669,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata serve: conversation save: %zu tokens not written (%s)\n",
                                  tokens, de.c_str());
             };
+            rewind_cut();
             while (conversations.size() > 0) save_exit(conversations.take(0));
             if (live_ok && !live.empty() && !wss_mgr.active() && !live_wss) {
                 (void) conversations.take_reuse();   // its RAM goes before the live session's capture
